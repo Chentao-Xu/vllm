@@ -20,6 +20,9 @@ from vllm.model_executor.layers.quantization.fp_quant import (
     fused_quantize_mx,
     matmul_mxf4_bf16,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    is_layer_skipped,
+)
 from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.logger import init_logger
@@ -36,6 +39,8 @@ _ROTATION_CACHE: dict[
     tuple[int, str, int | None], torch.Tensor
 ] = {}
 _MXFP4_SCALE_GROUP_SIZE = 32
+_MXFP4_INPUT_ALIGNMENT = 128
+_MXFP4_OUTPUT_ALIGNMENT = 8
 _SUPPORTED_MXFP4_ROTATION_GROUP_SIZES = (32,)
 _DEFAULT_MXFP4_ABS_MAX_GLOBAL_SCALE = 3.0
 _DEFAULT_MXFP4_QUEST_GLOBAL_SCALE = 1.0
@@ -84,6 +89,26 @@ def _replace_or_copy_parameter_data(
         parameter.data.copy_(value)
     else:
         parameter.data = value
+
+
+def _finite_mx_scale_mask(scale: torch.Tensor) -> torch.Tensor:
+    return torch.isfinite(scale.view(torch.float8_e8m0fnu).to(torch.float32))
+
+
+def _fill_mx_scale_padding(
+    scale: torch.Tensor,
+    valid_rows: int,
+    valid_cols: int,
+) -> None:
+    scale_one = torch.ones(
+        (),
+        dtype=torch.float32,
+        device=scale.device,
+    ).to(torch.float8_e8m0fnu)
+    if valid_rows < scale.size(0):
+        scale[valid_rows:, :] = scale_one
+    if valid_cols < scale.size(1):
+        scale[:, valid_cols:] = scale_one
 
 
 def _build_rotation_matrix(
@@ -231,15 +256,12 @@ class QutlassOnlineMxfp4Config(QuantizationConfig):
     ) -> LinearMethodBase | None:
         if isinstance(layer, LinearBase):
             if self.modules_to_not_convert is not None:
-                if self.skip_with_substr:
-                    is_skipped = any(
-                        module in prefix for module in self.modules_to_not_convert
-                    )
-                else:
-                    is_skipped = any(
-                        prefix.endswith(module)
-                        for module in self.modules_to_not_convert
-                    )
+                is_skipped = is_layer_skipped(
+                    prefix=prefix,
+                    ignored_layers=self.modules_to_not_convert,
+                    fused_mapping=self.packed_modules_mapping,
+                    skip_with_substr=self.skip_with_substr,
+                )
                 if is_skipped:
                     if prefix.startswith("visual.") or ".visual." in prefix:
                         logger.warning(
@@ -284,16 +306,62 @@ class QutlassOnlineMxfp4LinearMethod(LinearMethodBase):
                 f"{list(_SUPPORTED_MXFP4_ROTATION_GROUP_SIZES)}"
             )
 
-        if input_size_per_partition % self.group_size != 0:
-            raise ValueError(
-                "The input size must be divisible by hadamard_group_size for qutlass_online_mxfp4"
+        padded_input_size_per_partition = _round_up(
+            input_size_per_partition,
+            _MXFP4_INPUT_ALIGNMENT,
+        )
+        input_padding_size = (
+            padded_input_size_per_partition - input_size_per_partition
+        )
+        layer.qutlass_original_input_size_per_partition = input_size_per_partition
+        layer.qutlass_padded_input_size_per_partition = (
+            padded_input_size_per_partition
+        )
+        layer.qutlass_input_padding_size = input_padding_size
+        if input_padding_size:
+            logger.warning(
+                "[QutlassOnlineMXFP4] Padding input dim for %s: %s -> %s "
+                "(+%s)",
+                self.layer_prefix,
+                input_size_per_partition,
+                padded_input_size_per_partition,
+                input_padding_size,
             )
 
         output_size_per_partition = sum(output_partition_sizes)
-        rounded_output_size_per_partition = _round_up(output_size_per_partition, 128)
+        padded_output_size_per_partition = _round_up(
+            output_size_per_partition,
+            _MXFP4_OUTPUT_ALIGNMENT,
+        )
+        output_padding_size = (
+            padded_output_size_per_partition - output_size_per_partition
+        )
+        rounded_output_size_per_partition = _round_up(
+            padded_output_size_per_partition, 128
+        )
+        layer.qutlass_original_output_size_per_partition = (
+            output_size_per_partition
+        )
+        layer.qutlass_padded_output_size_per_partition = (
+            padded_output_size_per_partition
+        )
+        layer.qutlass_output_padding_size = output_padding_size
+        if output_padding_size:
+            logger.warning(
+                "[QutlassOnlineMXFP4] Padding output dim for %s: %s -> %s "
+                "(+%s)",
+                self.layer_prefix,
+                output_size_per_partition,
+                padded_output_size_per_partition,
+                output_padding_size,
+            )
         rounded_scale_cols = _round_up(
-            input_size_per_partition // self.scale_group_size,
+            padded_input_size_per_partition // self.scale_group_size,
             4,
+        )
+        layer.qutlass_output_size_per_partition = output_size_per_partition
+        layer.qutlass_scale_cols = (
+            padded_input_size_per_partition // self.scale_group_size
         )
 
         weight_loader = extra_weight_attrs.get("weight_loader")
@@ -315,8 +383,8 @@ class QutlassOnlineMxfp4LinearMethod(LinearMethodBase):
 
         qweight = Parameter(
             torch.empty(
-                output_size_per_partition,
-                input_size_per_partition // 2,
+                padded_output_size_per_partition,
+                padded_input_size_per_partition // 2,
                 dtype=torch.uint8,
             ),
             requires_grad=False,
@@ -381,25 +449,76 @@ class QutlassOnlineMxfp4LinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         raw_weight = layer.weight.data
+        original_input_size = layer.qutlass_original_input_size_per_partition
+        original_output_size = layer.qutlass_original_output_size_per_partition
+        padded_input_size = layer.qutlass_padded_input_size_per_partition
+        input_padding_size = layer.qutlass_input_padding_size
+        padded_output_size = layer.qutlass_padded_output_size_per_partition
+        output_padding_size = layer.qutlass_output_padding_size
         hadamard_matrix = _get_rotation_matrix(
             self.group_size,
             layer.weight.device.type,
             layer.weight.device.index,
         )
 
+        if (
+            raw_weight.size(0) < original_output_size
+            or raw_weight.size(1) < original_input_size
+        ):
+            raise ValueError(
+                "qutlass_online_mxfp4: loaded BF16 weight shape is smaller "
+                f"than original shape for {self.layer_prefix}: "
+                f"{tuple(raw_weight.shape)} < "
+                f"({original_output_size}, {original_input_size})"
+            )
+
+        raw_weight = raw_weight[
+            :original_output_size,
+            :original_input_size,
+        ]
         if not torch.isfinite(raw_weight).all():
             raise ValueError("qutlass_online_mxfp4: loaded BF16 weights contain NaN/Inf")
 
         weight_bf16 = raw_weight.to(torch.bfloat16)
+        if input_padding_size:
+            padded_weight = weight_bf16.new_zeros(
+                weight_bf16.size(0),
+                padded_input_size,
+            )
+            padded_weight[:, : weight_bf16.size(1)].copy_(weight_bf16)
+            weight_bf16 = padded_weight
+        if output_padding_size:
+            padded_weight = weight_bf16.new_zeros(
+                padded_output_size,
+                weight_bf16.size(1),
+            )
+            padded_weight[: weight_bf16.size(0), :].copy_(weight_bf16)
+            weight_bf16 = padded_weight
         q_weight, weight_scales = fused_quantize_mx(
             weight_bf16,
             hadamard_matrix,
             self.quant_config.forward_method,
         )
 
-        if not torch.isfinite(weight_scales.view(torch.float8_e8m0fnu).to(torch.float32)).all():
-            raise ValueError("qutlass_online_mxfp4: fused MX weight scales contain NaN/Inf")
+        valid_scale_rows = layer.qutlass_output_size_per_partition
+        valid_scale_cols = layer.qutlass_scale_cols
+        valid_weight_scales = weight_scales[:valid_scale_rows, :valid_scale_cols]
+        if not _finite_mx_scale_mask(valid_weight_scales).all():
+            raise ValueError(
+                "qutlass_online_mxfp4: fused MX weight scales contain "
+                f"NaN/Inf in {self.layer_prefix}; weight_shape="
+                f"{tuple(weight_bf16.shape)}, scale_shape="
+                f"{tuple(weight_scales.shape)}, valid_scale_shape="
+                f"{tuple(valid_weight_scales.shape)}"
+            )
 
+        _fill_mx_scale_padding(
+            weight_scales,
+            valid_rows=valid_scale_rows,
+            valid_cols=valid_scale_cols,
+        )
+
+        _replace_or_copy_parameter_data(layer.weight, weight_bf16)
         _replace_or_copy_parameter_data(layer.hadamard_matrix, hadamard_matrix)
         _replace_or_copy_parameter_data(layer.qweight, q_weight)
         _replace_or_copy_parameter_data(
@@ -432,10 +551,26 @@ class QutlassOnlineMxfp4LinearMethod(LinearMethodBase):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x_flat = x.contiguous().flatten(end_dim=-2)
+        padded_input_size = layer.qutlass_padded_input_size_per_partition
+        if x_flat.size(-1) > padded_input_size:
+            raise ValueError(
+                "qutlass_online_mxfp4: input activation dim exceeds padded "
+                f"input size for {self.layer_prefix}: {x_flat.size(-1)} > "
+                f"{padded_input_size}"
+            )
+        if x_flat.size(-1) < padded_input_size:
+            padded_x_flat = x_flat.new_zeros(x_flat.size(0), padded_input_size)
+            padded_x_flat[:, : x_flat.size(1)].copy_(x_flat)
+            x_flat = padded_x_flat
         x_flat_q, x_flat_scales = fused_quantize_mx(
             x_flat,
             layer.hadamard_matrix,
             self.quant_config.forward_method,
+        )
+        _fill_mx_scale_padding(
+            x_flat_scales,
+            valid_rows=x_flat.size(0),
+            valid_cols=padded_input_size // self.scale_group_size,
         )
 
         _replace_or_copy_parameter_data(
@@ -461,6 +596,9 @@ class QutlassOnlineMxfp4LinearMethod(LinearMethodBase):
         )
 
         y = y.view(*x.shape[:-1], y.shape[-1])
+        original_output_size = layer.qutlass_original_output_size_per_partition
+        if y.size(-1) > original_output_size:
+            y = y[..., :original_output_size]
         if bias is not None:
             y += bias
 
