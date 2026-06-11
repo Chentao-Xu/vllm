@@ -1197,6 +1197,106 @@ def cutlass_mxfp4_moe_mm(
     )
 
 
+def cutlass_mxfp8_mxfp4_mm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scales: torch.Tensor,
+    b_scales: torch.Tensor,
+    out_type: torch.dtype | None = None,
+) -> torch.Tensor:
+    # E8M0 block scales may arrive as torch.float8_e8m0fnu from quantization
+    # helpers. Stable ABI does not support that ScalarType yet, so pass the
+    # raw byte storage to the C++ op.
+    if a_scales.dtype is not torch.uint8:
+        a_scales = a_scales.view(torch.uint8)
+    if b_scales.dtype is not torch.uint8:
+        b_scales = b_scales.view(torch.uint8)
+    return torch.ops._C.cutlass_mxfp8_mxfp4_mm(
+        a,
+        b,
+        a_scales,
+        b_scales,
+        out_type,
+    )
+
+
+def cutlass_mxfp8_nvfp4_mm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scales: torch.Tensor,
+    b_scales: torch.Tensor,
+    out_type: torch.dtype | None = None,
+) -> torch.Tensor:
+    # Stable ABI does not expose E8M0/E4M3 scale scalar types consistently.
+    # The C++ entrypoint consumes raw byte storage and casts to CUTLASS types.
+    if a_scales.dtype is not torch.uint8:
+        a_scales = a_scales.view(torch.uint8)
+    if b_scales.dtype is not torch.uint8:
+        b_scales = b_scales.view(torch.uint8)
+    return torch.ops._C.cutlass_mxfp8_nvfp4_mm(
+        a,
+        b,
+        a_scales,
+        b_scales,
+        out_type,
+    )
+
+
+if hasattr(torch.ops._C, "cutlass_mxfp8_mxfp4_mm"):
+
+    @register_fake("_C::cutlass_mxfp8_mxfp4_mm")
+    def cutlass_mxfp8_mxfp4_mm_fake(
+        a: torch.Tensor,
+        b: torch.Tensor,
+        a_scales: torch.Tensor,
+        b_scales: torch.Tensor,
+        out_type: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        out_dtype = out_type if out_type is not None else torch.bfloat16
+        return torch.empty((a.size(0), b.size(0)), device=a.device, dtype=out_dtype)
+
+
+if hasattr(torch.ops._C, "cutlass_mxfp8_nvfp4_mm"):
+
+    @register_fake("_C::cutlass_mxfp8_nvfp4_mm")
+    def cutlass_mxfp8_nvfp4_mm_fake(
+        a: torch.Tensor,
+        b: torch.Tensor,
+        a_scales: torch.Tensor,
+        b_scales: torch.Tensor,
+        out_type: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        out_dtype = out_type if out_type is not None else torch.bfloat16
+        return torch.empty((a.size(0), b.size(0)), device=a.device, dtype=out_dtype)
+
+
+
+
+def mxfp8_quantize_cutlass_layout(
+    input: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.ops._C.mxfp8_quantize_cutlass_layout(input)
+
+
+if hasattr(torch.ops._C, "mxfp8_quantize_cutlass_layout"):
+
+    @register_fake("_C::mxfp8_quantize_cutlass_layout")
+    def mxfp8_quantize_cutlass_layout_fake(
+        input: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, k = input.shape
+        padded_m = ((m + 127) // 128) * 128
+        scale_cols = k // 32
+        padded_scale_cols = ((scale_cols + 3) // 4) * 4
+        q = torch.empty_like(input, dtype=torch.float8_e4m3fn)
+        scales = torch.empty(
+            (padded_m * padded_scale_cols, ),
+            device=input.device,
+            dtype=torch.uint8,
+        )
+        return q, scales
+
+
 def mxfp8_experts_quant(
     input_tensor: torch.Tensor,
     problem_sizes: torch.Tensor,

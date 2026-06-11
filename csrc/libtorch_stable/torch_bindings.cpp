@@ -122,6 +122,16 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       " Tensor a_blockscale, Tensor b_blockscales,"
       " Tensor problem_sizes, Tensor expert_offsets, Tensor sf_offsets) -> ()");
 
+  // cutlass mxfp8 x mxfp4 dense block scaled GEMM
+  ops.def(
+      "cutlass_mxfp8_mxfp4_mm(Tensor A, Tensor B,"
+      " Tensor A_scales, Tensor B_scales, ScalarType? out_type) -> Tensor");
+  // cutlass mxfp8 x nvfp4 dense block scaled GEMM
+  ops.def(
+      "cutlass_mxfp8_nvfp4_mm(Tensor A, Tensor B,"
+      " Tensor A_scales, Tensor B_scales, ScalarType? out_type) -> Tensor");
+  ops.def("mxfp8_quantize_cutlass_layout(Tensor input) -> (Tensor, Tensor)");
+
   // Compute NVFP4 block quantized tensor.
   ops.def(
       "scaled_fp4_quant(Tensor input,"

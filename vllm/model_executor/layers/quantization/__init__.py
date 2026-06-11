@@ -32,6 +32,11 @@ QuantizationMethods = Literal[
     "inc",
     "mxfp4",
     "gpt_oss_mxfp4",
+    "my_mxfp4",
+    "nvfp4",
+    "bf16_nvfp4",
+    "bf16_mxfp4",
+    "mxfp8_mxfp4",
     "deepseek_v4_fp8",
     "cpu_awq",
     "online",
@@ -139,6 +144,11 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
     )
     from .moe_wna16 import MoeWNA16Config
     from .mxfp4 import GptOssMxfp4Config, Mxfp4Config
+    from .mxfp8_mxfp4 import Mxfp8Mxfp4Config
+    from .bf16_nvfp4 import Bf16Nvfp4Config
+    from .bf16_mxfp4 import Bf16Mxfp4Config
+    from .my_mxfp4 import Mxfp4FlashinferConfig
+    from .nvfp4 import Nvfp4Config
     from .online.base import OnlineQuantizationConfig
     from .torchao import TorchAOConfig
 
@@ -165,6 +175,11 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         "inc": INCConfig,
         "mxfp4": Mxfp4Config,
         "gpt_oss_mxfp4": GptOssMxfp4Config,
+        "my_mxfp4": Mxfp4FlashinferConfig,
+        "nvfp4": Nvfp4Config,
+        "bf16_nvfp4": Bf16Nvfp4Config,
+        "bf16_mxfp4": Bf16Mxfp4Config,
+        "mxfp8_mxfp4": Mxfp8Mxfp4Config,
         "deepseek_v4_fp8": DeepseekV4FP8Config,
         "cpu_awq": CPUAWQConfig,
         "humming": HummingConfig,
